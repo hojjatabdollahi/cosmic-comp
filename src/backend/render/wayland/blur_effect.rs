@@ -394,10 +394,12 @@ where
             texture_entry.take();
         }
         if texture_entry.is_none() {
-            let gl_texture = renderer
+            let gl_texture: GlesTexture = renderer
                 .as_mut()
                 .create_buffer(Fourcc::Abgr8888, tex_size)
                 .map_err(R::from_gles_error)?;
+            // SAFETY: cached per damage tracker, which renders with this renderer only.
+            unsafe { gl_texture.set_context_local() };
             *texture_entry = Some(R::tex_from_gl(&renderer.as_ref().context_id(), gl_texture));
         }
 
@@ -406,10 +408,12 @@ where
             texture_entry.as_ref().unwrap(),
         )
         .unwrap();
-        let mut off_texture = renderer
+        let mut off_texture: GlesTexture = renderer
             .as_mut()
             .create_buffer(Fourcc::Abgr8888, tex_size)
             .map_err(R::from_gles_error)?;
+        // SAFETY: only used within this call, on this renderer.
+        unsafe { off_texture.set_context_local() };
         std::mem::drop(renderer);
 
         // The capture and all blur passes run in order on this context, so they need no fences.
@@ -513,9 +517,11 @@ fn blit_from_active_fb(
         let dst_buffer = dst_phys
             .to_logical(1)
             .to_buffer(1, Transform::Normal, &Size::default());
-        let mut tmp_texture = renderer
+        let mut tmp_texture: GlesTexture = renderer
             .as_mut()
             .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
+        // SAFETY: only used within this call, on this renderer.
+        unsafe { tmp_texture.set_context_local() };
         let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
         std::mem::drop(renderer);
 
