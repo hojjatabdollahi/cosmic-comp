@@ -15,7 +15,6 @@ use smithay::{
                 GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform,
                 UniformName, UniformType, UniformValue, ffi,
             },
-            sync::SyncPoint,
             utils::{CommitCounter, DamageSet},
         },
     },
@@ -413,9 +412,9 @@ where
             .map_err(R::from_gles_error)?;
         std::mem::drop(renderer);
 
-        let sync = blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
+        // The capture and all blur passes run in order on this context, so they need no fences.
+        blit_from_active_fb(gles_frame, src, dst, transform, &mut texture)
             .map_err(R::from_gles_error)?;
-        gles_frame.wait(&sync).map_err(R::from_gles_error)?;
 
         let mut textures = [&mut texture, &mut off_texture];
         render_blur(
@@ -486,14 +485,14 @@ fn blit_from_active_fb(
     dst: Rectangle<i32, Physical>,
     transform: Transform,
     to_texture: &mut GlesTexture,
-) -> Result<SyncPoint, GlesError> {
+) -> Result<(), GlesError> {
     let tex_size = to_texture.size();
     let tex_size_phys = tex_size.to_logical(1, Transform::Normal).to_physical(1);
     let fb_size = frame.output_size();
 
     let mut renderer = frame.renderer();
     let mut fb = renderer.as_mut().bind(to_texture)?;
-    let sync = {
+    {
         let mut subframe = renderer
             .as_mut()
             .render(&mut fb, tex_size_phys, Transform::Normal)?;
@@ -501,8 +500,8 @@ fn blit_from_active_fb(
             Color32F::TRANSPARENT,
             &[Rectangle::from_size(tex_size_phys)],
         )?;
-        subframe.finish()?
-    };
+        subframe.finish_unflushed()?;
+    }
 
     if transform != Transform::Normal {
         // We need to copy to a temporary texture to do an actual
@@ -519,15 +518,13 @@ fn blit_from_active_fb(
             .create_buffer(Fourcc::Abgr8888, dst_buffer.size)?;
         let mut fb_tmp = renderer.as_mut().bind(&mut tmp_texture)?;
         std::mem::drop(renderer);
-        frame.wait(&sync)?;
 
-        let sync = frame.blit_to(
+        let _ = frame.blit_to(
             &mut fb_tmp,
             dst_phys,
             Rectangle::from_size(dst_phys.size),
             TextureFilter::Linear,
         )?;
-        frame.wait(&sync)?;
         std::mem::drop(fb_tmp);
 
         // now we bind the target texture with `Transform::Normal`
@@ -537,7 +534,6 @@ fn blit_from_active_fb(
         let mut frame = renderer
             .as_mut()
             .render(&mut fb, tex_size_phys, Transform::Normal)?;
-        frame.wait(&sync)?;
         Frame::render_texture_from_to(
             &mut frame,
             &tmp_texture,
@@ -551,18 +547,18 @@ fn blit_from_active_fb(
             1.0,
         )?;
         std::mem::drop(tmp_texture);
-        frame.finish()
+        frame.finish_unflushed()
     } else {
         std::mem::drop(renderer);
-        frame.wait(&sync)?;
-        frame.blit_to(
+        let _ = frame.blit_to(
             &mut fb,
             dst,
             src.to_logical(1., Transform::Normal, &Size::default())
                 .to_physical(1.)
                 .to_i32_round(),
             TextureFilter::Linear,
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -629,9 +625,8 @@ fn render_blur(
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
         })?;
-        let sync = frame.finish()?;
+        frame.finish_unflushed()?;
         std::mem::drop(fb);
-        renderer.wait(&sync)?;
 
         textures.swap(0, 1);
     }
@@ -692,9 +687,8 @@ fn render_blur(
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::REPEAT as i32);
             gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::REPEAT as i32);
         })?;
-        let sync = frame.finish()?;
+        frame.finish_unflushed()?;
         std::mem::drop(fb);
-        renderer.wait(&sync)?;
 
         textures.swap(0, 1);
     }
