@@ -63,8 +63,9 @@ use smithay::{
     output::{Output, OutputNoMode},
     reexports::{
         calloop::{
-            EventLoop, LoopHandle, RegistrationToken,
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
             channel::{Event, Sender, channel},
+            generic::Generic,
             timer::{TimeoutAction, Timer},
         },
         drm::control::{connector, crtc},
@@ -172,6 +173,8 @@ pub struct SurfaceThreadState {
     false_misses: u64,
     missed_plot_name: tracy_client::PlotName,
     false_miss_plot_name: tracy_client::PlotName,
+    render_lead_plot_name: tracy_client::PlotName,
+    gpu_time_plot_name: tracy_client::PlotName,
 }
 
 pub type GbmDrmOutput = DrmOutput<
@@ -560,6 +563,8 @@ fn surface_thread(
         tracy_client::PlotName::new_leak(format!("{name} sequence delta"));
     let missed_plot_name = tracy_client::PlotName::new_leak(format!("{name} missed vblanks"));
     let false_miss_plot_name = tracy_client::PlotName::new_leak(format!("{name} false misses"));
+    let render_lead_plot_name = tracy_client::PlotName::new_leak(format!("{name} render lead, ms"));
+    let gpu_time_plot_name = tracy_client::PlotName::new_leak(format!("{name} gpu time, ms"));
 
     let mut state = SurfaceThreadState {
         api,
@@ -597,6 +602,8 @@ fn surface_thread(
         false_misses: 0,
         missed_plot_name,
         false_miss_plot_name,
+        render_lead_plot_name,
+        gpu_time_plot_name,
     };
 
     let signal = event_loop.get_signal();
@@ -763,6 +770,7 @@ impl SurfaceThreadState {
         let interval =
             Duration::from_secs_f64(1_000. / drm_helpers::calculate_refresh_rate(mode) as f64);
         self.timings.set_refresh_interval(Some(interval));
+        self.timings.set_vblank_duration(vblank_duration(&mode));
 
         const SAFETY_MARGIN: u32 = 2; // Magic two frames margin taken from kwin to not trigger low-framerate-compensation
         let min_min_refresh_interval = Duration::from_secs_f64(1. / 30.); // 30Hz
@@ -1019,6 +1027,10 @@ impl SurfaceThreadState {
         let estimated_presentation =
             Duration::from(self.clock.now()) + self.timings.next_presentation_time(&self.clock);
         let render_start = self.timings.next_render_time(&self.clock);
+        tracy_client::Client::running().unwrap().plot(
+            self.render_lead_plot_name,
+            self.timings.render_lead().as_secs_f64() * 1000.,
+        );
 
         let timer = if render_start.is_zero() {
             trace!("Running late for frame.");
@@ -1411,12 +1423,35 @@ impl SurfaceThreadState {
                     elem.sync.wait()?;
                 }
 
+                // Watch when the GPU finishes, so the scheduler leaves enough time for it.
+                let gpu_done = match &frame_result.primary_element {
+                    PrimaryPlaneElement::Swapchain(elem) => elem.sync.export(),
+                    _ => None,
+                };
+
                 match compositor.queue_frame(feedback) {
                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
                         self.timings.submitted_for_presentation(&self.clock);
 
                         // Update `state` after `queue_frame`, before any early return from errors
                         if x.is_ok() {
+                            if let Some(fence) = gpu_done {
+                                let submitted = self.clock.now();
+                                let _ = self.loop_handle.insert_source(
+                                    Generic::new(fence, Interest::READ, Mode::OneShot),
+                                    move |_, _, state| {
+                                        let done = state.clock.now();
+                                        state.timings.gpu_done(submitted, done);
+                                        tracy_client::Client::running().unwrap().plot(
+                                            state.gpu_time_plot_name,
+                                            smithay::utils::Time::elapsed(&submitted, done)
+                                                .as_secs_f64()
+                                                * 1000.,
+                                        );
+                                        Ok(PostAction::Remove)
+                                    },
+                                );
+                            }
                             let new_state = QueueState::WaitingForVBlank {
                                 redraw_needed: false,
                             };
@@ -1665,6 +1700,16 @@ fn get_surface_dmabuf_feedback(
         overlay_scanout_feedback,
         primary_scanout_feedback,
     }
+}
+
+/// The vertical blanking period of `mode`.
+fn vblank_duration(mode: &smithay::reexports::drm::control::Mode) -> Duration {
+    let (_, vdisplay) = mode.size();
+    let (_, _, vtotal) = mode.vsync();
+    let (_, _, htotal) = mode.hsync();
+    let lines = u64::from(vtotal.saturating_sub(vdisplay));
+    // clock is in kHz: a line takes htotal / (clock * 1000) seconds.
+    Duration::from_nanos(lines * u64::from(htotal) * 1_000_000 / u64::from(mode.clock()).max(1))
 }
 
 #[derive(Debug, PartialEq, Eq)]

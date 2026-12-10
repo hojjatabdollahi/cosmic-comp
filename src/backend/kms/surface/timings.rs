@@ -8,6 +8,8 @@ use tracing::{debug, error};
 
 const BASE_SAFETY_MARGIN: Duration = Duration::from_millis(3);
 const SAMPLE_TIME_WINDOW: usize = 5;
+/// Slack on top of the measured GPU time, for frame-to-frame variance.
+const GPU_HEADROOM: Duration = Duration::from_millis(1);
 
 pub struct Timings {
     refresh_interval_ns: Option<NonZeroU64>,
@@ -17,6 +19,13 @@ pub struct Timings {
 
     pub pending_frame: Option<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
+    /// How long the GPU worked on recent frames after they were submitted.
+    gpu_times: VecDeque<Duration>,
+    /// When the GPU finished the last frame, so waiting behind it isn't counted as GPU time.
+    last_gpu_done: Option<Time<Monotonic>>,
+    /// The vertical blanking period. A flip has to be latched when it starts, but the
+    /// presentation timestamp is taken when it ends.
+    vblank_duration: Duration,
 }
 
 #[derive(Debug)]
@@ -90,6 +99,9 @@ impl Timings {
 
             pending_frame: None,
             previous_frames: VecDeque::new(),
+            gpu_times: VecDeque::with_capacity(SAMPLE_TIME_WINDOW),
+            last_gpu_done: None,
+            vblank_duration: Duration::ZERO,
         }
     }
 
@@ -106,6 +118,10 @@ impl Timings {
             .and_then(NonZeroU64::new);
 
         self.previous_frames.clear();
+    }
+
+    pub fn set_vblank_duration(&mut self, duration: Duration) {
+        self.vblank_duration = duration;
     }
 
     pub fn set_min_refresh_interval(&mut self, min_interval: Option<Duration>) {
@@ -230,6 +246,54 @@ impl Timings {
             .unwrap_or(Duration::ZERO)
     }
 
+    /// Records that the GPU finished a frame submitted at `submitted`.
+    pub fn gpu_done(&mut self, submitted: Time<Monotonic>, done: Time<Monotonic>) {
+        let start = self
+            .last_gpu_done
+            .map_or(submitted, |prev| prev.max(submitted));
+        self.last_gpu_done = Some(done);
+        if self.gpu_times.len() == SAMPLE_TIME_WINDOW {
+            self.gpu_times.pop_front();
+        }
+        self.gpu_times.push_back(Time::elapsed(&start, done));
+    }
+
+    /// The slowest submit time of the last `window` frames, so a frame with ordinary
+    /// variance still makes its VBlank.
+    pub fn max_submittime(&self, window: usize) -> Option<Duration> {
+        if self.previous_frames.len() < window || window == 0 {
+            return None;
+        }
+        self.previous_frames
+            .iter()
+            .rev()
+            .take(window)
+            .map(|f| f.submit_time())
+            .max()
+    }
+
+    /// How long before the VBlank a render has to start: the slowest recent CPU submit time
+    /// (or half a refresh without samples), the slowest recent GPU time plus headroom (at
+    /// least the old fixed 3ms), and the blanking period, since the flip is latched when
+    /// blanking starts.
+    pub fn render_lead(&self) -> Duration {
+        const MIN_MARGIN: Duration = Duration::from_millis(3);
+        let cpu = self.max_submittime(SAMPLE_TIME_WINDOW).unwrap_or_else(|| {
+            let half_refresh = self
+                .refresh_interval_ns
+                .map_or(Duration::ZERO, |ns| Duration::from_nanos(ns.get() / 2));
+            MIN_MARGIN.max(half_refresh)
+        });
+        let gpu = self
+            .gpu_times
+            .iter()
+            .max()
+            .map_or(BASE_SAFETY_MARGIN, |max| {
+                (*max + GPU_HEADROOM).max(BASE_SAFETY_MARGIN)
+            });
+        cpu + gpu + self.vblank_duration
+    }
+
     pub fn avg_submittime(&self, window: usize) -> Option<Duration> {
         if self.previous_frames.len() < window || window == 0 {
             return None;
@@ -344,33 +408,17 @@ impl Timings {
             return false;
         }
 
-        const MIN_MARGIN: Duration = Duration::from_millis(3);
-        let baseline = if let Some(refresh_interval_ns) = self.refresh_interval_ns {
-            MIN_MARGIN.max(Duration::from_nanos(refresh_interval_ns.get() / 2))
-        } else {
-            MIN_MARGIN
-        };
-
         let next_presentation_time =
             last_presentation_time + Duration::from_nanos(min_refresh_interval_ns);
-        let deadline = next_presentation_time.saturating_sub(
-            if let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) {
-                avg_submittime
-            } else {
-                baseline
-            } + BASE_SAFETY_MARGIN,
-        );
+        let deadline = next_presentation_time.saturating_sub(self.render_lead());
 
         now >= deadline
     }
 
     pub fn next_render_time(&self, clock: &Clock<Monotonic>) -> Duration {
-        let Some(refresh_interval) = self.refresh_interval_ns else {
+        if self.refresh_interval_ns.is_none() {
             return Duration::ZERO; // we don't know what to expect, so render immediately.
-        };
-
-        const MIN_MARGIN: Duration = Duration::from_millis(3);
-        let baseline = MIN_MARGIN.max(Duration::from_nanos(refresh_interval.get() / 2));
+        }
 
         let estimated_presentation_time = self.next_presentation_time(clock);
         if estimated_presentation_time.is_zero() {
@@ -382,11 +430,6 @@ impl Timings {
             return Duration::ZERO;
         }
 
-        let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) else {
-            return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
-        };
-
-        let margin = avg_submittime + BASE_SAFETY_MARGIN;
-        estimated_presentation_time.saturating_sub(margin)
+        estimated_presentation_time.saturating_sub(self.render_lead())
     }
 }
