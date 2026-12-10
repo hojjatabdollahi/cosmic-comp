@@ -167,6 +167,11 @@ pub struct SurfaceThreadState {
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
     sequence_delta_plot_name: tracy_client::PlotName,
+    /// Presentations that really missed their VBlank, and ones that only looked late.
+    missed_presentations: u64,
+    false_misses: u64,
+    missed_plot_name: tracy_client::PlotName,
+    false_miss_plot_name: tracy_client::PlotName,
 }
 
 pub type GbmDrmOutput = DrmOutput<
@@ -553,6 +558,8 @@ fn surface_thread(
         tracy_client::PlotName::new_leak(format!("{name} presentation misprediction, ms"));
     let sequence_delta_plot_name =
         tracy_client::PlotName::new_leak(format!("{name} sequence delta"));
+    let missed_plot_name = tracy_client::PlotName::new_leak(format!("{name} missed vblanks"));
+    let false_miss_plot_name = tracy_client::PlotName::new_leak(format!("{name} false misses"));
 
     let mut state = SurfaceThreadState {
         api,
@@ -586,6 +593,10 @@ fn surface_thread(
         time_since_presentation_plot_name,
         presentation_misprediction_plot_name,
         sequence_delta_plot_name,
+        missed_presentations: 0,
+        false_misses: 0,
+        missed_plot_name,
+        false_miss_plot_name,
     };
 
     let signal = event_loop.get_signal();
@@ -900,13 +911,39 @@ impl SurfaceThreadState {
                 None => Refresh::Unknown,
             };
 
-            if let Some(last_sequence) = self.last_sequence {
-                let delta = sequence as f64 - last_sequence as f64;
+            let sequence_delta = self
+                .last_sequence
+                .map(|last_sequence| sequence.wrapping_sub(last_sequence));
+            if let Some(delta) = sequence_delta {
                 tracy_client::Client::running()
                     .unwrap()
-                    .plot(self.sequence_delta_plot_name, delta);
+                    .plot(self.sequence_delta_plot_name, delta as f64);
             }
             self.last_sequence = Some(sequence);
+
+            if let Some(presentation_time) = presentation_time
+                && !self.timings.vrr()
+            {
+                match classify_presentation(
+                    presentation_time.saturating_sub(estimated_presentation_time),
+                    self.timings.refresh_interval(),
+                    sequence_delta,
+                ) {
+                    Presentation::OnTime => {}
+                    Presentation::Missed => {
+                        self.missed_presentations += 1;
+                        tracy_client::Client::running()
+                            .unwrap()
+                            .plot(self.missed_plot_name, self.missed_presentations as f64);
+                    }
+                    Presentation::FalseMiss => {
+                        self.false_misses += 1;
+                        tracy_client::Client::running()
+                            .unwrap()
+                            .plot(self.false_miss_plot_name, self.false_misses as f64);
+                    }
+                }
+            }
 
             feedback.presented(clock, refresh, sequence as u64, flags);
 
@@ -1630,6 +1667,32 @@ fn get_surface_dmabuf_feedback(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Presentation {
+    OnTime,
+    /// Presented at least one VBlank after the one it was scheduled for.
+    Missed,
+    /// Later than estimated, but presented at the first VBlank after the previous frame, which
+    /// is the earliest it could be shown. The estimate was wrong, not the frame.
+    FalseMiss,
+}
+
+/// Classifies a presentation from how late it was against its estimate and how many VBlanks
+/// passed since the previous presented frame. Only meaningful without VRR.
+fn classify_presentation(
+    late: Duration,
+    refresh: Duration,
+    sequence_delta: Option<u32>,
+) -> Presentation {
+    if refresh.is_zero() || late <= refresh / 2 {
+        Presentation::OnTime
+    } else if sequence_delta == Some(1) {
+        Presentation::FalseMiss
+    } else {
+        Presentation::Missed
+    }
+}
+
 fn take_screencopy_frames(
     output: &Output,
     elements: &[CosmicElement<GlMultiRenderer>],
@@ -1992,4 +2055,54 @@ fn postprocess_elements<'a>(
     )
     .map(CosmicElement::<GlMultiRenderer>::Postprocess)
     .collect::<Vec<_>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Presentation, classify_presentation};
+    use std::time::Duration;
+
+    const REFRESH: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn on_time_within_half_a_refresh() {
+        let late = Duration::from_millis(3);
+        assert_eq!(
+            classify_presentation(late, REFRESH, Some(1)),
+            Presentation::OnTime
+        );
+        assert_eq!(
+            classify_presentation(late, REFRESH, Some(4)),
+            Presentation::OnTime
+        );
+    }
+
+    #[test]
+    fn late_after_a_skipped_vblank_is_a_miss() {
+        assert_eq!(
+            classify_presentation(REFRESH, REFRESH, Some(2)),
+            Presentation::Missed
+        );
+        // No previous sequence to compare with: trust the timestamp.
+        assert_eq!(
+            classify_presentation(REFRESH, REFRESH, None),
+            Presentation::Missed
+        );
+    }
+
+    #[test]
+    fn late_at_the_next_vblank_is_a_wrong_estimate() {
+        assert_eq!(
+            classify_presentation(REFRESH, REFRESH, Some(1)),
+            Presentation::FalseMiss
+        );
+    }
+
+    #[test]
+    fn unknown_refresh_never_misses() {
+        assert_eq!(
+            classify_presentation(Duration::from_secs(1), Duration::ZERO, Some(3)),
+            Presentation::OnTime
+        );
+    }
 }
