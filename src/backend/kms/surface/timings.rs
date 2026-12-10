@@ -390,6 +390,19 @@ impl Timings {
         }
     }
 
+    /// The time until the first VBlank a render started now can still make. When less than
+    /// `render_lead` is left before the next one, that's the one after it. Returns whether
+    /// it skipped ahead.
+    pub fn reachable_presentation_time(&self, clock: &Clock<Monotonic>) -> (Duration, bool) {
+        let next = self.next_presentation_time(clock);
+        // Nvidia always renders immediately and VRR presents whenever the frame is ready.
+        if next.is_zero() || self.vrr || self.vendor == Some(0x10de) || next >= self.render_lead() {
+            return (next, false);
+        }
+        let refresh = Duration::from_nanos(self.refresh_interval_ns.map_or(0, |ns| ns.get()));
+        (next + refresh, true)
+    }
+
     pub fn past_min_render_time(&self, clock: &Clock<Monotonic>) -> bool {
         let now: Duration = clock.now().into();
         let Some(min_refresh_interval_ns) = self.min_refresh_interval_ns else {

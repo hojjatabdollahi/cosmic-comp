@@ -174,6 +174,8 @@ pub struct SurfaceThreadState {
     missed_plot_name: tracy_client::PlotName,
     false_miss_plot_name: tracy_client::PlotName,
     render_lead_plot_name: tracy_client::PlotName,
+    late_requests: u64,
+    late_request_plot_name: tracy_client::PlotName,
     gpu_time_plot_name: tracy_client::PlotName,
 }
 
@@ -563,6 +565,7 @@ fn surface_thread(
         tracy_client::PlotName::new_leak(format!("{name} sequence delta"));
     let missed_plot_name = tracy_client::PlotName::new_leak(format!("{name} missed vblanks"));
     let false_miss_plot_name = tracy_client::PlotName::new_leak(format!("{name} false misses"));
+    let late_request_plot_name = tracy_client::PlotName::new_leak(format!("{name} late requests"));
     let render_lead_plot_name = tracy_client::PlotName::new_leak(format!("{name} render lead, ms"));
     let gpu_time_plot_name = tracy_client::PlotName::new_leak(format!("{name} gpu time, ms"));
 
@@ -603,6 +606,8 @@ fn surface_thread(
         missed_plot_name,
         false_miss_plot_name,
         render_lead_plot_name,
+        late_requests: 0,
+        late_request_plot_name,
         gpu_time_plot_name,
     };
 
@@ -1024,8 +1029,15 @@ impl SurfaceThreadState {
             };
         }
 
-        let estimated_presentation =
-            Duration::from(self.clock.now()) + self.timings.next_presentation_time(&self.clock);
+        let (to_presentation, skipped_ahead) =
+            self.timings.reachable_presentation_time(&self.clock);
+        let estimated_presentation = Duration::from(self.clock.now()) + to_presentation;
+        if skipped_ahead {
+            self.late_requests += 1;
+            tracy_client::Client::running()
+                .unwrap()
+                .plot(self.late_request_plot_name, self.late_requests as f64);
+        }
         let render_start = self.timings.next_render_time(&self.clock);
         tracy_client::Client::running().unwrap().plot(
             self.render_lead_plot_name,
